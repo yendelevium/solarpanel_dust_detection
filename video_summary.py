@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from math import isfinite
 
 
 DEFAULT_DUST_THRESHOLD = 0.5
@@ -23,7 +24,13 @@ class VideoSummary:
     _longest_dusty_run: int = field(init=False, default=0)
     _first_dusty_frame: int | None = field(init=False, default=None)
 
-    def record(self, dust_score):
+    def __post_init__(self):
+        if not isfinite(self.fps) or self.fps <= 0:
+            raise ValueError("Frame rate must be positive and finite")
+        if not 0.0 <= self.threshold <= 1.0:
+            raise ValueError("Dust threshold must be between 0 and 1")
+
+    def record(self, dust_score: float | None) -> str | None:
         """Record one decoded frame and return its label, if it has a score."""
         if dust_score is not None and not 0.0 <= dust_score <= 1.0:
             raise ValueError(f"Model returned an invalid Dusty score: {dust_score}")

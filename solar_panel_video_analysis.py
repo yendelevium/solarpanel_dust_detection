@@ -1,4 +1,6 @@
 import argparse
+from contextlib import nullcontext
+from csv import writer as csv_writer
 from errno import EEXIST, ENOTEMPTY
 from importlib import import_module
 import json
@@ -8,7 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
-from video_summary import VideoSummary
+from video_summary import DEFAULT_DUST_THRESHOLD, VideoSummary
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_INPUT = PROJECT_DIR / "Solar Panel Videos" / "Clean Solar Panel 1.mp4"
@@ -174,7 +176,10 @@ def locate_solar_panel(frame):
         return None
     return x, y, width, height
 
-def process_video_headless(input_video_path, output_video_path, model, preprocess_fn, img_size):
+def process_video_headless(
+    input_video_path, output_video_path, model, preprocess_fn, img_size, *,
+    dust_threshold=DEFAULT_DUST_THRESHOLD, frame_csv=None,
+):
     """Annotate decoded frames and publish the video after encoding finishes."""
     import cv2
 
@@ -189,7 +194,7 @@ def process_video_headless(input_video_path, output_video_path, model, preproces
         fps = cap.get(cv2.CAP_PROP_FPS)
         if not isfinite(fps) or fps <= 0:
             raise ValueError(f"Input video has no positive frame rate: {input_video_path}")
-        summary = VideoSummary(fps)
+        summary = VideoSummary(fps, dust_threshold)
         readable, frame = cap.read()
         if not readable:
             raise ValueError(f"Input video has no readable frames: {input_video_path}")
@@ -202,6 +207,9 @@ def process_video_headless(input_video_path, output_video_path, model, preproces
             try:
                 if not writer.isOpened():
                     raise RuntimeError(f"Could not create MP4 output: {destination}")
+                frame_log = csv_writer(frame_csv) if frame_csv is not None else None
+                if frame_log is not None:
+                    frame_log.writerow(("frame_number", "time_seconds", "label", "dust_score"))
                 print(f"Processing {input_video_path}...")
                 start_time = time.monotonic()
                 while readable:
@@ -217,6 +225,9 @@ def process_video_headless(input_video_path, output_video_path, model, preproces
                     if label is not None:
                         annotate_frame(frame, bbox, label, dust_score)
                     writer.write(frame)
+                    if frame_log is not None:
+                        timestamp = (summary.frames - 1) / fps
+                        frame_log.writerow((summary.frames, f"{timestamp:.6f}", label or "Unclassified", dust_score))
                     if summary.frames % 300 == 0:
                         elapsed = time.monotonic() - start_time
                         print(f"Processed {summary.frames} frames ({elapsed:.1f}s elapsed)")
@@ -237,10 +248,9 @@ def annotate_frame(frame, bbox, label, dust_score):
     import cv2
 
     x, y, width, height = bbox
-    confidence = dust_score if label == "Dusty" else 1 - dust_score
     color = (0, 0, 255) if label == "Dusty" else (0, 255, 0)
     cv2.rectangle(frame, (x, y), (x + width, y + height), color, 3)
-    title = f"{label} ({confidence:.2f})"
+    title = f"{label} (dust {dust_score:.3f})"
     font = cv2.FONT_HERSHEY_SIMPLEX
     (text_width, text_height), _ = cv2.getTextSize(title, font, 0.8, 2)
     cv2.rectangle(frame, (x, y), (x + text_width + 10, y + text_height + 10), color, -1)
@@ -299,7 +309,16 @@ def main(argv=None):
         "--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
         help="destination for videos and summaries (defaults to the repository's Output Video directory)",
     )
+    parser.add_argument(
+        "--dust-threshold", type=float, default=DEFAULT_DUST_THRESHOLD,
+        help="label scores above this value Dusty (0 to 1, default: %(default)s)",
+    )
+    parser.add_argument(
+        "--frame-csv", action="store_true", help="also record frame labels and scores in a CSV file",
+    )
     args = parser.parse_args(argv)
+    if not 0.0 <= args.dust_threshold <= 1.0:
+        parser.error("--dust-threshold must be between 0 and 1")
 
     try:
         require_asset(args.video, "Input video")
@@ -332,15 +351,21 @@ def main(argv=None):
                 staged_result = Path(temporary_dir) / "result"
                 staged_result.mkdir()
                 video_output = staged_result / f"{result_name}.mp4"
-                summary = process_video_headless(
-                    args.video, video_output, model, application.preprocess_input, config["img_size"]
-                )
+                frame_csv = video_output.with_suffix(".csv")
+                frame_log = frame_csv.open("w", encoding="utf-8", newline="") if args.frame_csv else nullcontext()
+                with frame_log as stream:
+                    summary = process_video_headless(
+                        args.video, video_output, model, application.preprocess_input, config["img_size"],
+                        dust_threshold=args.dust_threshold, frame_csv=stream,
+                    )
                 report = {
                     "model": name,
                     "input_video": str(args.video.resolve()),
                     "annotated_video": video_output.name,
                     **summary,
                 }
+                if args.frame_csv:
+                    report["frame_csv"] = frame_csv.name
                 video_output.with_suffix(".json").write_text(
                     json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
                 )
