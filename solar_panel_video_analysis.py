@@ -1,20 +1,30 @@
-import os
-import cv2
-import numpy as np
-import tensorflow as tf
+import argparse
+from contextlib import nullcontext
+from csv import writer as csv_writer
+from errno import EEXIST, ENOTEMPTY
+from importlib import import_module
+import json
+from math import isfinite
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 import time
 
-print("TensorFlow Version:", tf.__version__)
-print("OpenCV Version:", cv2.__version__)
+from video_summary import DEFAULT_DUST_THRESHOLD, VideoSummary
 
-# Check GPU
-gpus = tf.config.list_physical_devices('GPU')
-if gpus:
+PROJECT_DIR = Path(__file__).resolve().parent
+DEFAULT_INPUT = PROJECT_DIR / "Solar Panel Videos" / "Clean Solar Panel 1.mp4"
+DEFAULT_OUTPUT_DIR = PROJECT_DIR / "Output Video"
+
+
+def configure_devices(tf):
+    gpus = tf.config.list_physical_devices("GPU")
     for gpu in gpus:
-        tf.config.experimental.set_memory_growth(gpu, True)
-    print("GPU is available and configured.")
-else:
-    print("No GPU found. Using CPU.")
+        try:
+            tf.config.experimental.set_memory_growth(gpu, True)
+        except RuntimeError as error:
+            print(f"Could not set GPU memory growth: {error}", file=sys.stderr)
+    print(f"TensorFlow devices: {', '.join(gpu.name for gpu in gpus) or 'CPU'}")
 
 # ---------------------------------------------------------
 # Model Building Functions
@@ -26,7 +36,7 @@ def build_inception_model():
     from tensorflow.keras.models import Model
     from tensorflow.keras.optimizers import Adam
     
-    base_model = InceptionV3(weights="imagenet", include_top=False, input_shape=(299, 299, 3))
+    base_model = InceptionV3(weights=None, include_top=False, input_shape=(299, 299, 3))
     base_model.trainable = False
     
     x = base_model.output
@@ -45,7 +55,7 @@ def build_resnet_model():
     from tensorflow.keras.models import Model
     from tensorflow.keras.optimizers import Adam
     
-    base_model = ResNet50(weights="imagenet", include_top=False, input_shape=(224, 224, 3))
+    base_model = ResNet50(weights=None, include_top=False, input_shape=(224, 224, 3))
     base_model.trainable = False
     
     x = base_model.output
@@ -64,7 +74,7 @@ def build_vgg_model():
     from tensorflow.keras.models import Model
     from tensorflow.keras.optimizers import Adam
     
-    base_model = VGG16(weights="imagenet", include_top=False, input_shape=(224, 224, 3))
+    base_model = VGG16(weights=None, include_top=False, input_shape=(224, 224, 3))
     base_model.trainable = False
     
     x = base_model.output
@@ -83,7 +93,7 @@ def build_densenet_model():
     from tensorflow.keras.models import Model
     from tensorflow.keras.optimizers import Adam
     
-    base_model = DenseNet121(weights="imagenet", include_top=False, input_shape=(224, 224, 3))
+    base_model = DenseNet121(weights=None, include_top=False, input_shape=(224, 224, 3))
     base_model.trainable = False
     
     x = base_model.output
@@ -103,31 +113,27 @@ def build_densenet_model():
 MODELS_CONFIG = {
     "inception": {
         "build_fn": build_inception_model,
-        "preprocess_fn": __import__('tensorflow.keras.applications.inception_v3', fromlist=['preprocess_input']).preprocess_input,
+        "application": "inception_v3",
         "img_size": (299, 299),
         "weights_path": "best_inception_solar.keras",
-        "output_suffix": "inception"
     },
     "resnet": {
         "build_fn": build_resnet_model,
-        "preprocess_fn": __import__('tensorflow.keras.applications.resnet50', fromlist=['preprocess_input']).preprocess_input,
+        "application": "resnet50",
         "img_size": (224, 224),
         "weights_path": "best_resnet_solar.keras",
-        "output_suffix": "resnet"
     },
     "vgg": {
         "build_fn": build_vgg_model,
-        "preprocess_fn": __import__('tensorflow.keras.applications.vgg16', fromlist=['preprocess_input']).preprocess_input,
+        "application": "vgg16",
         "img_size": (224, 224),
         "weights_path": "best_vgg_solar.keras",
-        "output_suffix": "vgg"
     },
     "densenet": {
         "build_fn": build_densenet_model,
-        "preprocess_fn": __import__('tensorflow.keras.applications.densenet', fromlist=['preprocess_input']).preprocess_input,
+        "application": "densenet",
         "img_size": (224, 224),
         "weights_path": "best_densenet_solar.keras",
-        "output_suffix": "densenet"
     }
 }
 
@@ -136,127 +142,245 @@ MODELS_CONFIG = {
 # ---------------------------------------------------------
 
 def predict_on_roi(roi_img, model, preprocess_fn, img_size):
-    """Prepares ROI for prediction."""
+    """Return the sigmoid score for the Dusty class."""
+    import cv2
+    import numpy as np
+    import tensorflow as tf
+
     rgb_roi = cv2.cvtColor(roi_img, cv2.COLOR_BGR2RGB)
     resized = cv2.resize(rgb_roi, img_size)
     input_tensor = preprocess_fn(tf.cast(np.expand_dims(resized, axis=0), tf.float32))
-    pred = model.predict(input_tensor, verbose=0)[0][0]
-    predicted_class = "Dusty" if pred > 0.5 else "Clean"
-    confidence = pred if pred > 0.5 else 1.0 - pred
-    return predicted_class, confidence
+    return float(model.predict(input_tensor, verbose=0)[0][0])
 
 def locate_solar_panel(frame):
     """Contours-based panel detection."""
+    import cv2
+    import numpy as np
+
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 50, 150)
     
-    kernel = np.ones((5,5), np.uint8)
+    kernel = np.ones((5, 5), np.uint8)
     dilated = cv2.dilate(edges, kernel, iterations=1)
     
     contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours: return None
-        
-    contours = sorted(contours, key=cv2.contourArea, reverse=True)
-    largest_contour = contours[0]
-    
-    if cv2.contourArea(largest_contour) < 5000: return None
-        
-    x, y, w, h = cv2.boundingRect(largest_contour)
-    return (x, y, w, h)
+    if not contours:
+        return None
 
-def process_video_headless(input_video_path, output_video_path, model, preprocess_fn, img_size):
-    """Processes video and saves output with tracking overlay."""
-    if not os.path.exists(input_video_path):
-        print(f"Error: Video {input_video_path} not found.")
-        return
-        
-    cap = cv2.VideoCapture(input_video_path)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
-    
-    print(f"Processing {total_frames} frames from {input_video_path}...")
-    start_time = time.time()
-    frame_count = 0
-    
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret: break
-            
-        bbox = locate_solar_panel(frame)
-        if bbox:
-            x, y, w, h = bbox
-            roi = frame[y:y+h, x:x+w]
-            if w > 50 and h > 50:
-                label, confidence = predict_on_roi(roi, model, preprocess_fn, img_size)
-                color = (0, 0, 255) # Red for Dusty
-                if label == "Clean": color = (0, 255, 0) # Green for Clean
+    largest_contour = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(largest_contour) < 5000:
+        return None
+    x, y, width, height = cv2.boundingRect(largest_contour)
+    if width <= 50 or height <= 50:
+        return None
+    return x, y, width, height
 
-                cv2.rectangle(frame, (x, y), (x+w, y+h), color, 3)
-                text = f"{label} ({confidence:.2f})"
-                (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
-                # Position background rectangle and text INSIDE the bounding box (top-left)
-                cv2.rectangle(frame, (x, y), (x + tw + 10, y + th + 10), color, -1)
-                cv2.putText(frame, text, (x + 5, y + th + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-        
-        out.write(frame)
-        frame_count += 1
-        if frame_count % 30 == 0:
-            elapsed = time.time() - start_time
-            print(f"Processed {frame_count}/{total_frames} frames... ({elapsed:.2f}s elapsed)")
+def process_video_headless(
+    input_video_path, output_video_path, model, preprocess_fn, img_size, *,
+    dust_threshold=DEFAULT_DUST_THRESHOLD, frame_csv=None,
+):
+    """Annotate decoded frames and publish the video after encoding finishes."""
+    import cv2
 
-    cap.release()
-    out.release()
-    print(f"\nSaved result to: {output_video_path}")
+    destination = Path(output_video_path)
+    if destination.resolve() == Path(input_video_path).resolve():
+        raise ValueError(f"Output video would replace the input: {destination}")
+
+    cap = cv2.VideoCapture(str(input_video_path))
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"Could not open input video: {input_video_path}")
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not isfinite(fps) or fps <= 0:
+            raise ValueError(f"Input video has no positive frame rate: {input_video_path}")
+        summary = VideoSummary(fps, dust_threshold)
+        readable, frame = cap.read()
+        if not readable:
+            raise ValueError(f"Input video has no readable frames: {input_video_path}")
+        height, width = frame.shape[:2]
+
+        with TemporaryDirectory(dir=destination.parent) as temporary_dir:
+            temporary_video = Path(temporary_dir) / destination.name
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(str(temporary_video), fourcc, fps, (width, height))
+            try:
+                if not writer.isOpened():
+                    raise RuntimeError(f"Could not create MP4 output: {destination}")
+                frame_log = csv_writer(frame_csv) if frame_csv is not None else None
+                if frame_log is not None:
+                    frame_log.writerow(("frame_number", "time_seconds", "label", "dust_score"))
+                print(f"Processing {input_video_path}...")
+                start_time = time.monotonic()
+                while readable:
+                    if frame.shape[:2] != (height, width):
+                        raise ValueError(f"Frame {summary.frames + 1} has unexpected dimensions")
+                    bbox = locate_solar_panel(frame)
+                    dust_score = None
+                    if bbox is not None:
+                        x, y, roi_width, roi_height = bbox
+                        roi = frame[y:y + roi_height, x:x + roi_width]
+                        dust_score = predict_on_roi(roi, model, preprocess_fn, img_size)
+                    label = summary.record(dust_score)
+                    if label is not None:
+                        annotate_frame(frame, bbox, label, dust_score)
+                    writer.write(frame)
+                    if frame_log is not None:
+                        timestamp = (summary.frames - 1) / fps
+                        frame_log.writerow((summary.frames, f"{timestamp:.6f}", label or "Unclassified", dust_score))
+                    if summary.frames % 300 == 0:
+                        elapsed = time.monotonic() - start_time
+                        print(f"Processed {summary.frames} frames ({elapsed:.1f}s elapsed)")
+                    readable, frame = cap.read()
+            finally:
+                writer.release()
+
+            if not temporary_video.is_file() or temporary_video.stat().st_size == 0:
+                raise RuntimeError(f"Video encoder produced no output: {destination}")
+            temporary_video.replace(destination)
+    finally:
+        cap.release()
+
+    return summary.as_dict()
+
+
+def annotate_frame(frame, bbox, label, dust_score):
+    import cv2
+
+    x, y, width, height = bbox
+    color = (0, 0, 255) if label == "Dusty" else (0, 255, 0)
+    cv2.rectangle(frame, (x, y), (x + width, y + height), color, 3)
+    title = f"{label} (dust {dust_score:.3f})"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (text_width, text_height), _ = cv2.getTextSize(title, font, 0.8, 2)
+    cv2.rectangle(frame, (x, y), (x + text_width + 10, y + text_height + 10), color, -1)
+    cv2.putText(frame, title, (x + 5, y + text_height + 5), font, 0.8, (255, 255, 255), 2)
 
 # ---------------------------------------------------------
 # Main Execution Hub
 # ---------------------------------------------------------
 
-if __name__ == "__main__":
-    # Target Video
-    input_video = "Solar Panel Videos/Clean Solar Panel 1.mp4"
-    video_name = os.path.splitext(os.path.basename(input_video))[0]
-    
-    print(f"\n{'='*50}")
-    print(f"SOLAR PANEL VIDEO ANALYSIS SYSTEM")
-    print(f"{'='*50}\n")
-    
-    for model_name, config in MODELS_CONFIG.items():
-        print(f"\n>>> Running Pipeline for: {model_name.upper()}")
-        
-        weights_path = config["weights_path"]
-        
-        # 1. Load Model (Architecture + Weights)
-        if os.path.exists(weights_path):
-            print(f"Loading best weights from {weights_path}...")
+def require_asset(path, description):
+    with path.open("rb") as asset:
+        header = asset.read(60)
+    if not header:
+        raise ValueError(f"{description} is empty: {path}")
+    if header.startswith(b"version https://git-lfs.github.com/spec/v1"):
+        raise ValueError(f"{description} is a Git LFS pointer: {path}. Fetch the asset with Git LFS.")
+
+
+def load_model(tf, config, checkpoint):
+    try:
+        return tf.keras.models.load_model(checkpoint, compile=False)
+    except (OSError, ValueError, TypeError) as model_error:
+        model = config["build_fn"]()
+        try:
+            model.load_weights(checkpoint)
+        except (OSError, ValueError, TypeError) as weights_error:
+            raise RuntimeError(
+                f"Failed to load {checkpoint} as a model ({model_error}) "
+                f"or as weights ({weights_error})."
+            ) from weights_error
+        return model
+
+
+def publish_result(staged_result, output_dir, name):
+    """Publish the complete result together and preserve earlier runs."""
+    index = 1
+    while True:
+        destination = output_dir / (name if index == 1 else f"{name}_{index}")
+        if not destination.exists() and not destination.is_symlink():
             try:
-                # Preferred: Load full model if saved as such
-                model = tf.keras.models.load_model(weights_path)
-            except Exception:
-                # Fallback: Build and load weights manually
-                print(f"Restoring architecture and loading weights...")
-                model = config["build_fn"]()
-                model.load_weights(weights_path)
-        else:
-            print(f"WARNING: No weight file found at '{weights_path}'. Skipping.")
-            continue
-            
-        # 2. Process Target Video
-        # Dynamic naming: <video_name>_<model_suffix>.mp4
-        output_filename = f"Solar Panel Videos/{video_name}_{config['output_suffix']}.mp4"
-        process_video_headless(
-            input_video_path=input_video, 
-            output_video_path=output_filename, 
-            model=model, 
-            preprocess_fn=config["preprocess_fn"], 
-            img_size=config["img_size"]
-        )
-        print("-" * 50)
-        
-    print("\nALL MODELS PROCESSED. COMPARISON VIDEOS READY.")
+                return staged_result.rename(destination)
+            except OSError as error:
+                if error.errno not in (EEXIST, ENOTEMPTY):
+                    raise
+        index += 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Classify solar panel footage as Clean or Dusty.")
+    parser.add_argument("video", nargs="?", type=Path, default=DEFAULT_INPUT, help="input video path")
+    parser.add_argument(
+        "--model", action="append", choices=MODELS_CONFIG,
+        help="model to run (repeat to select several, defaults to all four)",
+    )
+    parser.add_argument(
+        "--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
+        help="destination for videos and summaries (defaults to the repository's Output Video directory)",
+    )
+    parser.add_argument(
+        "--dust-threshold", type=float, default=DEFAULT_DUST_THRESHOLD,
+        help="label scores above this value Dusty (0 to 1, default: %(default)s)",
+    )
+    parser.add_argument(
+        "--frame-csv", action="store_true", help="also record frame labels and scores in a CSV file",
+    )
+    args = parser.parse_args(argv)
+    if not 0.0 <= args.dust_threshold <= 1.0:
+        parser.error("--dust-threshold must be between 0 and 1")
+
+    try:
+        require_asset(args.video, "Input video")
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+    try:
+        import cv2
+        import numpy as np
+        import tensorflow as tf
+    except ImportError as error:
+        print(f"Could not import an inference dependency: {error}", file=sys.stderr)
+        return 1
+
+    print(f"TensorFlow {tf.__version__}, OpenCV {cv2.__version__}, NumPy {np.__version__}")
+    configure_devices(tf)
+
+    failed = False
+    for name in dict.fromkeys(args.model or MODELS_CONFIG):
+        config = MODELS_CONFIG[name]
+        checkpoint = PROJECT_DIR / config["weights_path"]
+        result_name = f"{args.video.stem}_{name}"
+        try:
+            require_asset(checkpoint, "Model checkpoint")
+            model = load_model(tf, config, checkpoint)
+            application = import_module(f"tensorflow.keras.applications.{config['application']}")
+            with TemporaryDirectory(dir=args.output_dir) as temporary_dir:
+                staged_result = Path(temporary_dir) / "result"
+                staged_result.mkdir()
+                video_output = staged_result / f"{result_name}.mp4"
+                frame_csv = video_output.with_suffix(".csv")
+                frame_log = frame_csv.open("w", encoding="utf-8", newline="") if args.frame_csv else nullcontext()
+                with frame_log as stream:
+                    summary = process_video_headless(
+                        args.video, video_output, model, application.preprocess_input, config["img_size"],
+                        dust_threshold=args.dust_threshold, frame_csv=stream,
+                    )
+                report = {
+                    "model": name,
+                    "input_video": str(args.video.resolve()),
+                    "annotated_video": video_output.name,
+                    **summary,
+                }
+                if args.frame_csv:
+                    report["frame_csv"] = frame_csv.name
+                video_output.with_suffix(".json").write_text(
+                    json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+                )
+                destination = publish_result(staged_result, args.output_dir, result_name)
+
+            counts = summary["frames"]
+            print(
+                f"{name}: {counts['classified']}/{counts['decoded']} frames classified "
+                f"({counts['clean']} Clean, {counts['dusty']} Dusty). Results saved to {destination}"
+            )
+        except Exception as error:
+            print(f"{name}: {error}", file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
