@@ -1,7 +1,9 @@
 import argparse
 from importlib import import_module
+from math import isfinite
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -156,66 +158,89 @@ def locate_solar_panel(frame):
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 50, 150)
     
-    kernel = np.ones((5,5), np.uint8)
+    kernel = np.ones((5, 5), np.uint8)
     dilated = cv2.dilate(edges, kernel, iterations=1)
     
     contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours: return None
-        
-    contours = sorted(contours, key=cv2.contourArea, reverse=True)
-    largest_contour = contours[0]
-    
-    if cv2.contourArea(largest_contour) < 5000: return None
-        
-    x, y, w, h = cv2.boundingRect(largest_contour)
-    return (x, y, w, h)
+    if not contours:
+        return None
+
+    largest_contour = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(largest_contour) < 5000:
+        return None
+    return cv2.boundingRect(largest_contour)
 
 def process_video_headless(input_video_path, output_video_path, model, preprocess_fn, img_size):
-    """Processes video and saves output with tracking overlay."""
+    """Annotate decoded frames and publish the video after encoding finishes."""
     import cv2
 
-    cap = cv2.VideoCapture(input_video_path)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
-    
-    print(f"Processing {total_frames} frames from {input_video_path}...")
-    start_time = time.time()
-    frame_count = 0
-    
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret: break
-            
-        bbox = locate_solar_panel(frame)
-        if bbox:
-            x, y, w, h = bbox
-            roi = frame[y:y+h, x:x+w]
-            if w > 50 and h > 50:
-                label, confidence = predict_on_roi(roi, model, preprocess_fn, img_size)
-                color = (0, 0, 255) # Red for Dusty
-                if label == "Clean": color = (0, 255, 0) # Green for Clean
+    destination = Path(output_video_path)
+    if destination.resolve() == Path(input_video_path).resolve():
+        raise ValueError(f"Output video would replace the input: {destination}")
 
-                cv2.rectangle(frame, (x, y), (x+w, y+h), color, 3)
-                text = f"{label} ({confidence:.2f})"
-                (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
-                # Position background rectangle and text INSIDE the bounding box (top-left)
-                cv2.rectangle(frame, (x, y), (x + tw + 10, y + th + 10), color, -1)
-                cv2.putText(frame, text, (x + 5, y + th + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-        
-        out.write(frame)
-        frame_count += 1
-        if frame_count % 30 == 0:
-            elapsed = time.time() - start_time
-            print(f"Processed {frame_count}/{total_frames} frames... ({elapsed:.2f}s elapsed)")
+    cap = cv2.VideoCapture(str(input_video_path))
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"Could not open input video: {input_video_path}")
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not isfinite(fps) or fps <= 0:
+            raise ValueError(f"Input video has no positive frame rate: {input_video_path}")
+        readable, frame = cap.read()
+        if not readable:
+            raise ValueError(f"Input video has no readable frames: {input_video_path}")
+        height, width = frame.shape[:2]
 
-    cap.release()
-    out.release()
-    print(f"\nSaved result to: {output_video_path}")
+        with TemporaryDirectory(dir=destination.parent) as temporary_dir:
+            temporary_video = Path(temporary_dir) / destination.name
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(str(temporary_video), fourcc, fps, (width, height))
+            try:
+                if not writer.isOpened():
+                    raise RuntimeError(f"Could not create MP4 output: {destination}")
+                print(f"Processing {input_video_path}...")
+                start_time = time.monotonic()
+                frame_count = 0
+                while readable:
+                    if frame.shape[:2] != (height, width):
+                        raise ValueError(f"Frame {frame_count + 1} has unexpected dimensions")
+                    annotate_frame(frame, model, preprocess_fn, img_size)
+                    writer.write(frame)
+                    frame_count += 1
+                    if frame_count % 300 == 0:
+                        elapsed = time.monotonic() - start_time
+                        print(f"Processed {frame_count} frames ({elapsed:.1f}s elapsed)")
+                    readable, frame = cap.read()
+            finally:
+                writer.release()
+
+            if not temporary_video.is_file() or temporary_video.stat().st_size == 0:
+                raise RuntimeError(f"Video encoder produced no output: {destination}")
+            temporary_video.replace(destination)
+    finally:
+        cap.release()
+
+    print(f"Saved {frame_count} frames to {destination}")
+
+
+def annotate_frame(frame, model, preprocess_fn, img_size):
+    import cv2
+
+    bbox = locate_solar_panel(frame)
+    if bbox is None:
+        return
+    x, y, width, height = bbox
+    if width <= 50 or height <= 50:
+        return
+
+    roi = frame[y:y + height, x:x + width]
+    label, confidence = predict_on_roi(roi, model, preprocess_fn, img_size)
+    color = (0, 0, 255) if label == "Dusty" else (0, 255, 0)
+    cv2.rectangle(frame, (x, y), (x + width, y + height), color, 3)
+    title = f"{label} ({confidence:.2f})"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (text_width, text_height), _ = cv2.getTextSize(title, font, 0.8, 2)
+    cv2.rectangle(frame, (x, y), (x + text_width + 10, y + text_height + 10), color, -1)
+    cv2.putText(frame, title, (x + 5, y + text_height + 5), font, 0.8, (255, 255, 255), 2)
 
 # ---------------------------------------------------------
 # Main Execution Hub
