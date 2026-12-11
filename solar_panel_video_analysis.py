@@ -1,10 +1,14 @@
 import argparse
+from errno import EEXIST, ENOTEMPTY
 from importlib import import_module
+import json
 from math import isfinite
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import time
+
+from video_summary import VideoSummary
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_INPUT = PROJECT_DIR / "Solar Panel Videos" / "Clean Solar Panel 1.mp4"
@@ -136,7 +140,7 @@ MODELS_CONFIG = {
 # ---------------------------------------------------------
 
 def predict_on_roi(roi_img, model, preprocess_fn, img_size):
-    """Prepares ROI for prediction."""
+    """Return the sigmoid score for the Dusty class."""
     import cv2
     import numpy as np
     import tensorflow as tf
@@ -144,10 +148,7 @@ def predict_on_roi(roi_img, model, preprocess_fn, img_size):
     rgb_roi = cv2.cvtColor(roi_img, cv2.COLOR_BGR2RGB)
     resized = cv2.resize(rgb_roi, img_size)
     input_tensor = preprocess_fn(tf.cast(np.expand_dims(resized, axis=0), tf.float32))
-    pred = model.predict(input_tensor, verbose=0)[0][0]
-    predicted_class = "Dusty" if pred > 0.5 else "Clean"
-    confidence = pred if pred > 0.5 else 1.0 - pred
-    return predicted_class, confidence
+    return float(model.predict(input_tensor, verbose=0)[0][0])
 
 def locate_solar_panel(frame):
     """Contours-based panel detection."""
@@ -168,7 +169,10 @@ def locate_solar_panel(frame):
     largest_contour = max(contours, key=cv2.contourArea)
     if cv2.contourArea(largest_contour) < 5000:
         return None
-    return cv2.boundingRect(largest_contour)
+    x, y, width, height = cv2.boundingRect(largest_contour)
+    if width <= 50 or height <= 50:
+        return None
+    return x, y, width, height
 
 def process_video_headless(input_video_path, output_video_path, model, preprocess_fn, img_size):
     """Annotate decoded frames and publish the video after encoding finishes."""
@@ -185,6 +189,7 @@ def process_video_headless(input_video_path, output_video_path, model, preproces
         fps = cap.get(cv2.CAP_PROP_FPS)
         if not isfinite(fps) or fps <= 0:
             raise ValueError(f"Input video has no positive frame rate: {input_video_path}")
+        summary = VideoSummary(fps)
         readable, frame = cap.read()
         if not readable:
             raise ValueError(f"Input video has no readable frames: {input_video_path}")
@@ -199,16 +204,22 @@ def process_video_headless(input_video_path, output_video_path, model, preproces
                     raise RuntimeError(f"Could not create MP4 output: {destination}")
                 print(f"Processing {input_video_path}...")
                 start_time = time.monotonic()
-                frame_count = 0
                 while readable:
                     if frame.shape[:2] != (height, width):
-                        raise ValueError(f"Frame {frame_count + 1} has unexpected dimensions")
-                    annotate_frame(frame, model, preprocess_fn, img_size)
+                        raise ValueError(f"Frame {summary.frames + 1} has unexpected dimensions")
+                    bbox = locate_solar_panel(frame)
+                    dust_score = None
+                    if bbox is not None:
+                        x, y, roi_width, roi_height = bbox
+                        roi = frame[y:y + roi_height, x:x + roi_width]
+                        dust_score = predict_on_roi(roi, model, preprocess_fn, img_size)
+                    label = summary.record(dust_score)
+                    if label is not None:
+                        annotate_frame(frame, bbox, label, dust_score)
                     writer.write(frame)
-                    frame_count += 1
-                    if frame_count % 300 == 0:
+                    if summary.frames % 300 == 0:
                         elapsed = time.monotonic() - start_time
-                        print(f"Processed {frame_count} frames ({elapsed:.1f}s elapsed)")
+                        print(f"Processed {summary.frames} frames ({elapsed:.1f}s elapsed)")
                     readable, frame = cap.read()
             finally:
                 writer.release()
@@ -219,21 +230,14 @@ def process_video_headless(input_video_path, output_video_path, model, preproces
     finally:
         cap.release()
 
-    print(f"Saved {frame_count} frames to {destination}")
+    return summary.as_dict()
 
 
-def annotate_frame(frame, model, preprocess_fn, img_size):
+def annotate_frame(frame, bbox, label, dust_score):
     import cv2
 
-    bbox = locate_solar_panel(frame)
-    if bbox is None:
-        return
     x, y, width, height = bbox
-    if width <= 50 or height <= 50:
-        return
-
-    roi = frame[y:y + height, x:x + width]
-    label, confidence = predict_on_roi(roi, model, preprocess_fn, img_size)
+    confidence = dust_score if label == "Dusty" else 1 - dust_score
     color = (0, 0, 255) if label == "Dusty" else (0, 255, 0)
     cv2.rectangle(frame, (x, y), (x + width, y + height), color, 3)
     title = f"{label} ({confidence:.2f})"
@@ -270,6 +274,20 @@ def load_model(tf, config, checkpoint):
         return model
 
 
+def publish_result(staged_result, output_dir, name):
+    """Publish the complete result together and preserve earlier runs."""
+    index = 1
+    while True:
+        destination = output_dir / (name if index == 1 else f"{name}_{index}")
+        if not destination.exists() and not destination.is_symlink():
+            try:
+                return staged_result.rename(destination)
+            except OSError as error:
+                if error.errno not in (EEXIST, ENOTEMPTY):
+                    raise
+        index += 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Classify solar panel footage as Clean or Dusty.")
     parser.add_argument("video", nargs="?", type=Path, default=DEFAULT_INPUT, help="input video path")
@@ -279,7 +297,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
-        help="destination for annotated videos (defaults to the repository's Output Video directory)",
+        help="destination for videos and summaries (defaults to the repository's Output Video directory)",
     )
     args = parser.parse_args(argv)
 
@@ -305,13 +323,33 @@ def main(argv=None):
     for name in dict.fromkeys(args.model or MODELS_CONFIG):
         config = MODELS_CONFIG[name]
         checkpoint = PROJECT_DIR / config["weights_path"]
-        destination = args.output_dir / f"{args.video.stem}_{name}.mp4"
+        result_name = f"{args.video.stem}_{name}"
         try:
             require_asset(checkpoint, "Model checkpoint")
             model = load_model(tf, config, checkpoint)
             application = import_module(f"tensorflow.keras.applications.{config['application']}")
-            process_video_headless(
-                str(args.video), str(destination), model, application.preprocess_input, config["img_size"]
+            with TemporaryDirectory(dir=args.output_dir) as temporary_dir:
+                staged_result = Path(temporary_dir) / "result"
+                staged_result.mkdir()
+                video_output = staged_result / f"{result_name}.mp4"
+                summary = process_video_headless(
+                    args.video, video_output, model, application.preprocess_input, config["img_size"]
+                )
+                report = {
+                    "model": name,
+                    "input_video": str(args.video.resolve()),
+                    "annotated_video": video_output.name,
+                    **summary,
+                }
+                video_output.with_suffix(".json").write_text(
+                    json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+                )
+                destination = publish_result(staged_result, args.output_dir, result_name)
+
+            counts = summary["frames"]
+            print(
+                f"{name}: {counts['classified']}/{counts['decoded']} frames classified "
+                f"({counts['clean']} Clean, {counts['dusty']} Dusty). Results saved to {destination}"
             )
         except (ImportError, OSError, ValueError, RuntimeError, cv2.error) as error:
             print(f"{name}: {error}", file=sys.stderr)
