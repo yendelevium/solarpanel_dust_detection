@@ -376,7 +376,7 @@ def main(argv=None):
                 f"{name}: {counts['classified']}/{counts['decoded']} frames classified "
                 f"({counts['clean']} Clean, {counts['dusty']} Dusty). Results saved to {destination}"
             )
-        except (ImportError, OSError, ValueError, RuntimeError, cv2.error) as error:
+        except Exception as error:
             print(f"{name}: {error}", file=sys.stderr)
             failed = True
     return int(failed)
